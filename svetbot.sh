@@ -14,6 +14,7 @@ SCAN_WAIT=${SCAN_WAIT:-8}         # сколько ждать ответов у�
 LAN_IF=${LAN_IF:-br-lan}
 LEASES=${LEASES:-/tmp/dhcp.leases}
 PROC=${PROC:-/proc}
+SYSNET=${SYSNET:-/sys/class/net}
 export TZ="${TZ_BOT:-EET-2EEST,M3.5.0/3,M10.5.0/4}"
 
 BEAT=$DIR/beat          # "время boot_id" последней отметки
@@ -125,6 +126,36 @@ cmd_stats() {
 }
 
 # --- Устройства
+# Кто к какой сети подключён. В $TMP/nets порядок сетей, в $TMP/macnet
+# строки "MAC сеть". Wi-Fi берём из списка клиентов точки, кабель из моста.
+scan_nets() {
+    : > "$TMP/nets"; : > "$TMP/macnet"; : > "$TMP/ports"
+    iwinfo 2>/dev/null | sed -n 's/^\([^ ]*\) .*ESSID: "\(.*\)".*/\1 \2/p' > "$TMP/aps"
+    while read -r ifc ssid; do
+        case $(iwinfo "$ifc" info 2>/dev/null </dev/null | grep -o '([0-9.]* GHz)' | head -n 1) in
+            "(2."*) band=" (2.4 ГГц)" ;;
+            "(5."*) band=" (5 ГГц)" ;;
+            *)      band= ;;
+        esac
+        net="📶 $ssid$band"
+        echo "$net" >> "$TMP/nets"
+        iwinfo "$ifc" assoclist 2>/dev/null </dev/null |
+            awk '$1 ~ /^[0-9A-Fa-f][0-9A-Fa-f]:/ {print tolower($1)}' |
+            while read -r m; do echo "$m $net"; done >> "$TMP/macnet"
+    done < "$TMP/aps"
+    echo "🔌 Кабель" >> "$TMP/nets"
+    # в мосту помним и порт: телефон, только что ушедший с Wi-Fi, ещё
+    # висит в ARP, и без этой проверки он попал бы в "Кабель"
+    for d in "$SYSNET/$LAN_IF/brif"/*; do
+        [ -f "$d/port_no" ] || continue
+        echo "$(($(cat "$d/port_no"))) ${d##*/}" >> "$TMP/ports"
+    done
+    brctl showmacs "$LAN_IF" 2>/dev/null |
+        awk -v pf="$TMP/ports" -v af="$TMP/aps" '
+            BEGIN { while ((getline l < af) > 0) { split(l,a," "); wifi[a[1]]=1 }
+                    while ((getline l < pf) > 0) { split(l,a," "); port[a[1]]=a[2] } }
+            $3=="no" && port[$1]!="" && !(port[$1] in wifi) { print tolower($2), "🔌 Кабель" }' >> "$TMP/macnet"
+}
 cmd_devices() {
     # пингуем всех, чтобы роутер перепроверил, кто на месте: телефоны
     # на ping могут молчать, но на ARP отвечают
@@ -133,21 +164,36 @@ cmd_devices() {
         ping -c 1 -W 1 "$ip" >/dev/null 2>&1 &
     done
     sleep "$SCAN_WAIT"
+    scan_nets
     f=$LEASES; [ -f "$f" ] || { : > "$TMP/none"; f=$TMP/none; }
     : > "$DEVMAP"
-    awk -v i="$LAN_IF" -v lf="$f" -v bl="$BLOCKED" -v dm="$DEVMAP" -v kb="$TMP/kb.json" '
-        BEGIN { while ((getline m < bl) > 0) { gsub(/ /,"",m); blocked[tolower(m)]=1 } }
+    awk -v i="$LAN_IF" -v lf="$f" -v bl="$BLOCKED" -v dm="$DEVMAP" -v kb="$TMP/kb.json" \
+        -v nf="$TMP/nets" -v mf="$TMP/macnet" '
+        BEGIN {
+            while ((getline m < bl) > 0) { gsub(/ /,"",m); blocked[tolower(m)]=1 }
+            while ((getline m < nf) > 0) if (!(m in seen)) { seen[m]=1; net[++nn]=m }
+            net[++nn]="❔ Сеть не определена"
+            while ((getline m < mf) > 0) {
+                k=substr(m,1,17); if (!(k in at)) at[k]=substr(m,19) } }
         FILENAME==lf { name[tolower($2)]=$4; next }
-        $6==i && $3=="0x2" {
-            mac=tolower($4); x=name[mac]; if (x=="" || x=="*") x="без имени"
-            n++; print n, mac, $1, x >> dm
-            tag = blocked[mac] ? "  ⛔заблокирован" : ""
-            r=r "\n" n ". " x tag "\n    " $1 "  " mac
-            safe=x; gsub(/["\\]/,"",safe)
-            if (blocked[mac]) btn="{\"text\":\"✅ Вернуть " safe "\",\"callback_data\":\"u:" mac "\"}"
-            else              btn="{\"text\":\"⛔ Отключить " safe "\",\"callback_data\":\"b:" mac "\"}"
-            rows=rows (rows?",":"") "[" btn "]" }
+        $6==i && $3=="0x2" { c++; dmac[c]=tolower($4); dip[c]=$1
+            g[c]=(dmac[c] in at) ? at[dmac[c]] : net[nn]; cnt[g[c]]++ }
         END {
+            for (k=1; k<=nn; k++) {
+                if (!cnt[net[k]]) continue
+                r=r "\n\n" net[k] ": " cnt[net[k]]
+                for (j=1; j<=c; j++) {
+                    if (g[j]!=net[k]) continue
+                    mac=dmac[j]; x=name[mac]; if (x=="" || x=="*") x="без имени"
+                    n++; print n, mac, dip[j], x >> dm
+                    tag = blocked[mac] ? "  ⛔заблокирован" : ""
+                    r=r "\n" n ". " x tag "\n    " dip[j] "  " mac
+                    safe=x; gsub(/["\\]/,"",safe)
+                    if (blocked[mac]) btn="{\"text\":\"✅ Вернуть " safe "\",\"callback_data\":\"u:" mac "\"}"
+                    else              btn="{\"text\":\"⛔ Отключить " safe "\",\"callback_data\":\"b:" mac "\"}"
+                    rows=rows (rows?",":"") "[" btn "]"
+                }
+            }
             printf "{\"inline_keyboard\":[%s]}", rows > kb
             printf "📱 Сейчас в сети: %d%s\n\nЖми кнопку под списком, или: /block <имя|номер>\n/blocked — кто отключён", n, r }' "$f" "$PROC/net/arp"
 }
