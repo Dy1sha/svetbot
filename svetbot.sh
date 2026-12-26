@@ -20,6 +20,7 @@ export TZ="${TZ_BOT:-EET-2EEST,M3.5.0/3,M10.5.0/4}"
 BEAT=$DIR/beat          # "время boot_id" последней отметки
 LOG=$DIR/outages        # "начало конец" по строке на отключение
 KNOWN=$DIR/known        # MAC-адреса, о которых уже сообщали
+ADBLOCK=${ADBLOCK:-/etc/init.d/adblock}   # служба блокировщика рекламы
 PLANNED=$DIR/planned    # есть файл = перезагрузку попросили через бота
 BLOCKED=$DIR/blocked    # MAC заблокированных устройств, по строке
 DEVMAP=$DIR/devmap      # нумерация из последнего /devices: "N MAC IP имя"
@@ -299,6 +300,31 @@ $ip  $mac"
     done < "$LEASES"
 }
 
+# --- Реклама (пакет adblock). Выключение через uci, поэтому переживает ребут
+cmd_ads() {   # $1 = on | off | пусто
+    [ -x "$ADBLOCK" ] || { echo "Блокировщик рекламы не установлен (пакет adblock)"; return; }
+    case $1 in
+        on|off)
+            [ "$1" = on ] && v=1 || v=0
+            if uci set adblock.global.adb_enabled=$v && uci commit adblock &&
+                "$ADBLOCK" restart </dev/null >/dev/null 2>&1; then
+                if [ $v = 1 ]; then echo "🛡 Включаю блокировку рекламы. Списки загрузятся за пару минут, проверить: /ads"
+                else echo "⚪ Выключаю блокировку рекламы. Вернуть: /ads on"; fi
+            else echo "⚠️ Не вышло переключить блокировку рекламы"; fi ;;
+        '')
+            if [ "$(uci -q get adblock.global.adb_enabled)" = 1 ]; then
+                echo "🛡 Блокировка рекламы включена"
+                "$ADBLOCK" status 2>/dev/null </dev/null | awk -F ' *: *' '
+                    /adblock_status/  { st=$2; if (st=="processing") print "Списки ещё загружаются"
+                                        else if (st!="enabled") print "Состояние: " st }
+                    /blocked_domains/ && st=="enabled" { print "Доменов в списке: " $2 }'
+                echo "Выключить: /ads off"
+            else echo "⚪ Блокировка рекламы выключена
+Включить: /ads on"; fi ;;
+        *) echo "Так: /ads, /ads on или /ads off" ;;
+    esac
+}
+
 # --- Команды
 cmd_status() {
     set -- $(total_since $(($(now) - 86400)))
@@ -314,6 +340,7 @@ cmd_help() {
 /block <имя> — отключить устройство (по имени или номеру)
 /unblock <имя> — включить обратно
 /blocked — кто сейчас отключён
+/ads — блокировка рекламы (/ads on, /ads off)
 /stats — статистика отключений
 /reboot — перезагрузить роутер"
 }
@@ -328,6 +355,7 @@ handle() {
         /block) [ -n "$arg" ] && cmd_block "$arg" || send "Укажи имя или номер: /block Серёжин телефон (список — /devices)" ;;
         /unblock) [ -n "$arg" ] && cmd_unblock "$arg" || send "Укажи имя, номер или MAC: /unblock ..." ;;
         /blocked) send "$(cmd_blocked)" ;;
+        /ads) send "$(cmd_ads "$arg")" ;;
         /reboot)
             # сперва подтвердить команду, иначе после загрузки она придёт снова
             api getUpdates -d "offset=$OFFSET&timeout=0&limit=1" ||
@@ -378,7 +406,7 @@ id=$(grep -o '"update_id":[0-9]*' "$TMP/out" | head -n 1 | cut -d: -f2)
 [ -n "$id" ] && OFFSET=$((id + 1))
 check_power
 apply_blocks            # восстановить блокировки после перезагрузки
-api setMyCommands --data-urlencode 'commands=[{"command":"status","description":"Свет и роутер"},{"command":"devices","description":"Кто в сети"},{"command":"block","description":"Отключить устройство (номер из /devices)"},{"command":"unblock","description":"Включить устройство обратно"},{"command":"blocked","description":"Кто сейчас отключён"},{"command":"stats","description":"Статистика отключений"},{"command":"reboot","description":"Перезагрузить роутер"}]'
+api setMyCommands --data-urlencode 'commands=[{"command":"status","description":"Свет и роутер"},{"command":"devices","description":"Кто в сети"},{"command":"block","description":"Отключить устройство (номер из /devices)"},{"command":"unblock","description":"Включить устройство обратно"},{"command":"blocked","description":"Кто сейчас отключён"},{"command":"ads","description":"Блокировка рекламы: on / off"},{"command":"stats","description":"Статистика отключений"},{"command":"reboot","description":"Перезагрузить роутер"}]'
 
 while :; do
     write_beat
