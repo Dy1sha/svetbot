@@ -176,7 +176,10 @@ cmd_devices() {
             while ((getline m < mf) > 0) {
                 k=substr(m,1,17); if (!(k in at)) at[k]=substr(m,19) } }
         FILENAME==lf { name[tolower($2)]=$4; next }
-        $6==i && $3=="0x2" { c++; dmac[c]=tolower($4); dip[c]=$1
+        $6==i && $3=="0x2" {
+            m=tolower($4)      # один MAC с несколькими IP = одно устройство
+            if (m in idx) { ips[idx[m]]=ips[idx[m]] ", " $1; next }
+            c++; idx[m]=c; dmac[c]=m; dip[c]=ips[c]=$1
             g[c]=(dmac[c] in at) ? at[dmac[c]] : net[nn]; cnt[g[c]]++ }
         END {
             for (k=1; k<=nn; k++) {
@@ -187,7 +190,7 @@ cmd_devices() {
                     mac=dmac[j]; x=name[mac]; if (x=="" || x=="*") x="без имени"
                     n++; print n, mac, dip[j], x >> dm
                     tag = blocked[mac] ? "  ⛔заблокирован" : ""
-                    r=r "\n" n ". " x tag "\n    " dip[j] "  " mac
+                    r=r "\n" n ". " x tag "\n    " ips[j] "  " mac
                     safe=x; gsub(/["\\]/,"",safe)
                     if (blocked[mac]) btn="{\"text\":\"✅ Вернуть " safe "\",\"callback_data\":\"u:" mac "\"}"
                     else              btn="{\"text\":\"⛔ Отключить " safe "\",\"callback_data\":\"b:" mac "\"}"
