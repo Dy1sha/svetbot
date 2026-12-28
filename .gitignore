@@ -4,6 +4,7 @@ config
 # Рабочие файлы бота (создаются на роутере)
 beat
 outages
+netlog
 known
 planned
 devmap
